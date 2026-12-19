@@ -169,23 +169,25 @@ function mp3FrameSeconds(bytes: Uint8Array): number | undefined {
         )
     )
         frame = mp3Frame(bytes, ++offset);
-    // A Xing, Info or VBRI frame holds no audio, and music-metadata reads the
-    // frame count it carries.
+    if (!frame) return;
+    // A Xing, Info or VBRI frame holds no audio. A payload that merely
+    // contains one of these words drops a single frame, which errs short.
     if (
-        !frame ||
         /Xing|Info|VBRI/.test(
             new TextDecoder().decode(
                 bytes.subarray(offset, offset + frame.length),
             ),
         )
-    )
-        return;
+    ) {
+        offset += frame.length;
+        frame = mp3Frame(bytes, offset);
+    }
     let seconds = 0;
     for (; frame; frame = mp3Frame(bytes, offset)) {
         seconds += frame.seconds;
         offset += frame.length;
     }
-    return seconds;
+    return seconds || undefined;
 }
 
 async function audioSeconds(bytes: Uint8Array): Promise<number> {

@@ -48,10 +48,13 @@ it("counts the frames of a VBR MP3 without a Xing header", async () => {
         bytes.set([255, 251, bitrateIndex << 4, 192]);
         return bytes;
     };
-    // Leading bytes that look like a sync word and a cut-off last frame
-    // are not audio.
+    // Leading bytes that look like a sync word, a Xing header frame without
+    // a LAME tag and a cut-off last frame are not audio.
+    const xing = frame(14, 1044);
+    xing.set(new TextEncoder().encode("Xing"), 21);
     const frames = [
         new Uint8Array([255, 255, 255, 255]),
+        xing,
         ...Array.from({ length: 10 }, () => frame(1, 104)),
         ...Array.from({ length: 100 }, () => frame(14, 1044)),
         frame(14, 1044).subarray(0, 500),
