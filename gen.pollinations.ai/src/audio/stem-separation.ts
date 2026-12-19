@@ -125,39 +125,67 @@ const MP3_KBPS = [
     [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
 ];
 
+const MP3_RATES = [44100, 48000, 32000];
+
+/** The MPEG Layer III frame that starts at `offset` and fits in `bytes`, if any. */
+function mp3Frame(
+    bytes: Uint8Array,
+    offset: number,
+): { length: number; seconds: number } | undefined {
+    if (
+        offset + 4 > bytes.length ||
+        bytes[offset] !== 255 ||
+        (bytes[offset + 1] & 224) !== 224
+    )
+        return;
+    const version = (bytes[offset + 1] >> 3) & 3;
+    const kbps = MP3_KBPS[version === 3 ? 0 : 1][bytes[offset + 2] >> 4];
+    const rate =
+        MP3_RATES[(bytes[offset + 2] >> 2) & 3] /
+        (version === 3 ? 1 : version === 2 ? 2 : 4);
+    if (version === 1 || ((bytes[offset + 1] >> 1) & 3) !== 1 || !kbps || !rate)
+        return;
+    const samples = version === 3 ? 1152 : 576;
+    const length =
+        Math.floor(((samples / 8) * kbps * 1000) / rate) +
+        ((bytes[offset + 2] >> 1) & 1);
+    if (offset + length > bytes.length) return;
+    return { length, seconds: samples / rate };
+}
+
 // Without a Xing header, music-metadata calls a stream CBR when its first
 // frames share a bitrate and divides the file size by it, which overstates a
 // VBR file that opens with silence several times over. Count the frames.
 function mp3FrameSeconds(bytes: Uint8Array): number | undefined {
+    // Start at the first frame that the next frame, or the file end, confirms.
     let offset = id3End(bytes);
+    let frame = mp3Frame(bytes, offset);
     while (
-        offset + 4 <= bytes.length &&
-        !(bytes[offset] === 255 && (bytes[offset + 1] & 224) === 224)
-    )
-        offset++;
-    let seconds = 0;
-    while (offset + 4 <= bytes.length) {
-        const version = (bytes[offset + 1] >> 3) & 3;
-        const kbps = MP3_KBPS[version === 3 ? 0 : 1][bytes[offset + 2] >> 4];
-        const rate =
-            [44100, 48000, 32000][(bytes[offset + 2] >> 2) & 3] /
-            (version === 3 ? 1 : version === 2 ? 2 : 4);
-        if (
-            bytes[offset] !== 255 ||
-            (bytes[offset + 1] & 224) !== 224 ||
-            version === 1 ||
-            ((bytes[offset + 1] >> 1) & 3) !== 1 ||
-            !kbps ||
-            !rate
+        offset < bytes.length &&
+        !(
+            frame &&
+            (offset + frame.length === bytes.length ||
+                mp3Frame(bytes, offset + frame.length))
         )
-            break;
-        const samples = version === 3 ? 1152 : 576;
-        seconds += samples / rate;
-        offset +=
-            Math.floor(((samples / 8) * kbps * 1000) / rate) +
-            ((bytes[offset + 2] >> 1) & 1);
+    )
+        frame = mp3Frame(bytes, ++offset);
+    // A Xing, Info or VBRI frame holds no audio, and music-metadata reads the
+    // frame count it carries.
+    if (
+        !frame ||
+        /Xing|Info|VBRI/.test(
+            new TextDecoder().decode(
+                bytes.subarray(offset, offset + frame.length),
+            ),
+        )
+    )
+        return;
+    let seconds = 0;
+    for (; frame; frame = mp3Frame(bytes, offset)) {
+        seconds += frame.seconds;
+        offset += frame.length;
     }
-    return seconds || undefined;
+    return seconds;
 }
 
 async function audioSeconds(bytes: Uint8Array): Promise<number> {
