@@ -40,6 +40,23 @@ it("meters decoded MP3 samples without charging encoder padding", async () => {
     expect(await stemInputSeconds(input())).toBe(0.25);
 });
 
+it("counts the frames of a VBR MP3 without a Xing header", async () => {
+    // MPEG-1 Layer III, 44.1 kHz mono: 10 frames at 32 kbit/s (104 bytes),
+    // then 100 at 320 kbit/s (1,044 bytes). Payloads stay zero.
+    const frame = (bitrateIndex: number, length: number) => {
+        const bytes = new Uint8Array(length);
+        bytes.set([255, 251, bitrateIndex << 4, 192]);
+        return bytes;
+    };
+    const frames = [
+        ...Array.from({ length: 10 }, () => frame(1, 104)),
+        ...Array.from({ length: 100 }, () => frame(14, 1044)),
+    ];
+    const file = new File(frames, "vbr.mp3", { type: "audio/mpeg" });
+
+    expect(await stemInputSeconds(file)).toBeCloseTo((110 * 1152) / 44100);
+});
+
 it("rejects invalid uploaded audio before provider execution", async () => {
     await expect(
         stemInputSeconds(new File(["invalid"], "bad.mp3")),

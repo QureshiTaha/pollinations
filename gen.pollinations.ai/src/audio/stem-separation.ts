@@ -56,6 +56,22 @@ export const stemRequestCost = createMiddleware<Env>(async (c, next) => {
     await next();
 });
 
+function id3End(bytes: Uint8Array): number {
+    if (
+        bytes.length < 10 ||
+        new TextDecoder().decode(bytes.subarray(0, 3)) !== "ID3"
+    )
+        return 0;
+    return (
+        10 +
+        ((bytes[6] & 127) << 21) +
+        ((bytes[7] & 127) << 14) +
+        ((bytes[8] & 127) << 7) +
+        (bytes[9] & 127) +
+        (bytes[5] & 16 ? 10 : 0)
+    );
+}
+
 // MP3 metadata duration includes encoder delay and padding. ElevenLabs meters
 // decoded samples instead. Read the gapless Xing/LAME extension when present.
 function mp3DecodedSeconds(
@@ -63,19 +79,7 @@ function mp3DecodedSeconds(
     sampleRate: number,
 ): number | undefined {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let start = 0;
-    if (
-        bytes.length >= 10 &&
-        new TextDecoder().decode(bytes.subarray(0, 3)) === "ID3"
-    ) {
-        start =
-            10 +
-            ((bytes[6] & 127) << 21) +
-            ((bytes[7] & 127) << 14) +
-            ((bytes[8] & 127) << 7) +
-            (bytes[9] & 127);
-        if (bytes[5] & 16) start += 10;
-    }
+    const start = id3End(bytes);
     for (
         let frame = start;
         frame < Math.min(start + 4096, bytes.length - 4);
@@ -115,6 +119,47 @@ function mp3DecodedSeconds(
     }
 }
 
+// Layer III kbit/s by bitrate index: MPEG-1, then MPEG-2 and 2.5.
+const MP3_KBPS = [
+    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+];
+
+// Without a Xing header, music-metadata calls a stream CBR when its first
+// frames share a bitrate and divides the file size by it, which overstates a
+// VBR file that opens with silence several times over. Count the frames.
+function mp3FrameSeconds(bytes: Uint8Array): number | undefined {
+    let offset = id3End(bytes);
+    while (
+        offset + 4 <= bytes.length &&
+        !(bytes[offset] === 255 && (bytes[offset + 1] & 224) === 224)
+    )
+        offset++;
+    let seconds = 0;
+    while (offset + 4 <= bytes.length) {
+        const version = (bytes[offset + 1] >> 3) & 3;
+        const kbps = MP3_KBPS[version === 3 ? 0 : 1][bytes[offset + 2] >> 4];
+        const rate =
+            [44100, 48000, 32000][(bytes[offset + 2] >> 2) & 3] /
+            (version === 3 ? 1 : version === 2 ? 2 : 4);
+        if (
+            bytes[offset] !== 255 ||
+            (bytes[offset + 1] & 224) !== 224 ||
+            version === 1 ||
+            ((bytes[offset + 1] >> 1) & 3) !== 1 ||
+            !kbps ||
+            !rate
+        )
+            break;
+        const samples = version === 3 ? 1152 : 576;
+        seconds += samples / rate;
+        offset +=
+            Math.floor(((samples / 8) * kbps * 1000) / rate) +
+            ((bytes[offset + 2] >> 1) & 1);
+    }
+    return seconds || undefined;
+}
+
 async function audioSeconds(bytes: Uint8Array): Promise<number> {
     const { format } = await parseBuffer(
         bytes,
@@ -123,7 +168,9 @@ async function audioSeconds(bytes: Uint8Array): Promise<number> {
     );
     const duration =
         format.codec?.includes("Layer 3") && format.sampleRate
-            ? (mp3DecodedSeconds(bytes, format.sampleRate) ?? format.duration)
+            ? (mp3DecodedSeconds(bytes, format.sampleRate) ??
+              mp3FrameSeconds(bytes) ??
+              format.duration)
             : format.duration;
     if (
         !duration ||
