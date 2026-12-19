@@ -67,7 +67,7 @@ import {
 import { generateLyria35 } from "../audio/lyria.ts";
 import { transcribeMai } from "../audio/mai-transcription.ts";
 import { generateSoniloSfx, SONILO_MODEL } from "../audio/sonilo.ts";
-import { audioSeconds } from "../audio/stem-separation.ts";
+import { stemInputSeconds } from "../audio/stem-separation.ts";
 import { toSimplified } from "../audio/zh-simplified.ts";
 import {
     type FallbackCandidate,
@@ -1722,6 +1722,20 @@ function isNestedTooDeeply(value: unknown, depth = 0): boolean {
     );
 }
 
+// The upload's copyright rejection body is undocumented. ElevenLabs' other
+// music copyright rejections are 4xx JSON naming it under `detail`, e.g.
+// detail.data.reason "copyrighted_material_detected".
+function isCopyrightRejection(error: UpstreamError): boolean {
+    const status = error.upstreamStatus ?? 0;
+    if (status < 400 || status >= 500 || !error.responseBody) return false;
+    try {
+        const { detail } = JSON.parse(error.responseBody);
+        return /copyright/i.test(JSON.stringify(detail) ?? "");
+    } catch {
+        return false;
+    }
+}
+
 async function uploadMusicReference(opts: {
     file: File;
     modelId: (typeof ELEVENLABS_MUSIC_MODEL_IDS)[ElevenLabsMusicModelName];
@@ -1743,6 +1757,11 @@ async function uploadMusicReference(opts: {
     // does not add to the $0.15/minute ingestion price.
     formData.append("extract_composition_plan", opts.modelId);
 
+    // ElevenLabs keeps half the upload price when it rejects the reference as
+    // copyrighted, and that rejection reports no duration. Measure it before
+    // paying, so a file we cannot measure is never uploaded.
+    const referenceSeconds = await stemInputSeconds(opts.file);
+
     opts.log.info("ElevenLabs music upload: filename={filename}, size={size}", {
         filename,
         size: opts.file.size,
@@ -1753,25 +1772,21 @@ async function uploadMusicReference(opts: {
         headers: { "xi-api-key": opts.apiKey },
         body: formData,
     });
-    // ElevenLabs keeps half the upload price when it rejects the reference as
-    // copyrighted. That error reports no duration, so bill half the decoded
-    // reference seconds.
-    let rejectedSeconds: number | undefined;
-    if (
-        !rawResponse.ok &&
-        /copyright/i.test(await rawResponse.clone().text())
-    ) {
-        rejectedSeconds = await audioSeconds(
-            new Uint8Array(await opts.file.arrayBuffer()),
-        ).catch(() => undefined);
+    let response: Response;
+    try {
+        response = await ensureUpstreamOk(rawResponse, uploadUrl);
+    } catch (error) {
+        if (error instanceof UpstreamError && isCopyrightRejection(error)) {
+            throw UpstreamError.fromProvider(error.upstreamStatus ?? 400, {
+                message: error.message,
+                requestUrl: error.requestUrl,
+                responseBody: error.responseBody,
+                upstreamHeaders: error.upstreamHeaders,
+                billedUsage: createAudioSecondsUsage(referenceSeconds / 2),
+            });
+        }
+        throw error;
     }
-    const response = await ensureUpstreamOk(
-        rawResponse,
-        uploadUrl,
-        rejectedSeconds === undefined
-            ? undefined
-            : createAudioSecondsUsage(rejectedSeconds / 2),
-    );
     return (await response.json()) as {
         song_id?: string;
         composition_plan?: { chunks?: { duration_ms?: unknown }[] };

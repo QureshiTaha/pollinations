@@ -115,7 +115,7 @@ function mp3DecodedSeconds(
     }
 }
 
-export async function audioSeconds(bytes: Uint8Array): Promise<number> {
+async function audioSeconds(bytes: Uint8Array): Promise<number> {
     const { format } = await parseBuffer(
         bytes,
         { size: bytes.length },

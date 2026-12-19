@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateMusic } from "../src/routes/audio.ts";
+import { silentWav } from "./helpers/silent-wav.ts";
 
 const log = {
     info: vi.fn(),
@@ -74,9 +75,7 @@ describe("ElevenLabs Music", () => {
                 modelName,
                 prompt: "[Verse]\nPlay this as warm indie disco",
                 durationSeconds: 45,
-                referenceAudio: new File(["reference"], "reference.mp3", {
-                    type: "audio/mpeg",
-                }),
+                referenceAudio: silentWav(12),
                 apiKey: "test-eleven-key",
                 log,
             });
@@ -153,9 +152,7 @@ describe("ElevenLabs Music", () => {
                 modelName: "elevenlabs/music-v2",
                 prompt: "warm indie disco",
                 compositionPlan: { chunks: "not a list" },
-                referenceAudio: new File(["reference"], "reference.mp3", {
-                    type: "audio/mpeg",
-                }),
+                referenceAudio: silentWav(12),
                 apiKey: "test-eleven-key",
                 log,
             }),
@@ -177,9 +174,7 @@ describe("ElevenLabs Music", () => {
                     modelName: "elevenlabs/music-v2",
                     prompt: "warm indie disco",
                     [field]: nested,
-                    referenceAudio: new File(["reference"], "reference.mp3", {
-                        type: "audio/mpeg",
-                    }),
+                    referenceAudio: silentWav(12),
                     apiKey: "test-eleven-key",
                     log,
                 }),
@@ -199,9 +194,7 @@ describe("ElevenLabs Music", () => {
             generateMusic({
                 modelName: "elevenlabs/music-v2",
                 prompt: "warm indie disco",
-                referenceAudio: new File(["reference"], "reference.mp3", {
-                    type: "audio/mpeg",
-                }),
+                referenceAudio: silentWav(12),
                 apiKey: "test-eleven-key",
                 log,
             }),
@@ -215,54 +208,75 @@ describe("ElevenLabs Music", () => {
     it.each([
         [
             "a copyright rejection",
-            "copyrighted_material_detected",
+            () =>
+                Response.json(
+                    {
+                        detail: {
+                            status: "bad_request",
+                            data: { reason: "copyrighted_material_detected" },
+                        },
+                    },
+                    { status: 400 },
+                ),
             { promptAudioSeconds: 6 },
         ],
-        ["another rejection", "invalid_audio", undefined],
+        [
+            "another rejection",
+            () =>
+                Response.json(
+                    { detail: { status: "invalid_audio" } },
+                    { status: 400 },
+                ),
+            undefined,
+        ],
+        [
+            "an outage page with a copyright footer",
+            () =>
+                new Response("<footer>Copyright 2026</footer>", {
+                    status: 503,
+                    headers: { "content-type": "text/html" },
+                }),
+            undefined,
+        ],
     ])(
         "bills half the reference seconds only for %s of the upload",
-        async (_, reason, billedUsage) => {
-            // 12 seconds of 8-bit mono silence at 800 Hz.
-            const wav = new Uint8Array(44 + 12 * 800);
-            const view = new DataView(wav.buffer);
-            wav.set(new TextEncoder().encode("RIFF"), 0);
-            view.setUint32(4, 36 + 12 * 800, true);
-            wav.set(new TextEncoder().encode("WAVEfmt "), 8);
-            view.setUint32(16, 16, true);
-            view.setUint16(20, 1, true);
-            view.setUint16(22, 1, true);
-            view.setUint32(24, 800, true);
-            view.setUint32(28, 800, true);
-            view.setUint16(32, 1, true);
-            view.setUint16(34, 8, true);
-            wav.set(new TextEncoder().encode("data"), 36);
-            view.setUint32(40, 12 * 800, true);
+        async (_, uploadResponse, billedUsage) => {
             const fetchMock = vi
                 .spyOn(globalThis, "fetch")
-                .mockResolvedValue(
-                    Response.json(
-                        { detail: { status: "bad_request", data: { reason } } },
-                        { status: 400 },
-                    ),
-                );
+                .mockImplementation(async () => uploadResponse());
 
             const error = await generateMusic({
                 modelName: "elevenlabs/music-v2",
                 prompt: "warm indie disco",
-                referenceAudio: new File([wav], "reference.wav", {
-                    type: "audio/wav",
-                }),
+                referenceAudio: silentWav(12),
                 apiKey: "test-eleven-key",
                 log,
             }).catch((caught: unknown) => caught);
 
-            expect(error).toMatchObject({ status: 400 });
+            expect(error).toBeInstanceOf(Error);
             expect((error as { billedUsage?: unknown }).billedUsage).toEqual(
                 billedUsage,
             );
             expect(fetchMock).toHaveBeenCalledTimes(1);
         },
     );
+
+    it("rejects a reference without a readable duration before the paid upload", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch");
+
+        await expect(
+            generateMusic({
+                modelName: "elevenlabs/music-v2",
+                prompt: "warm indie disco",
+                referenceAudio: new File(["reference"], "reference.mp3", {
+                    type: "audio/mpeg",
+                }),
+                apiKey: "test-eleven-key",
+                log,
+            }),
+        ).rejects.toMatchObject({ status: 400 });
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
 
     it("bills nothing when a compose request without a reference fails", async () => {
         vi.spyOn(globalThis, "fetch").mockResolvedValue(
