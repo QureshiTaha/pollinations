@@ -212,6 +212,58 @@ describe("ElevenLabs Music", () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+        [
+            "a copyright rejection",
+            "copyrighted_material_detected",
+            { promptAudioSeconds: 6 },
+        ],
+        ["another rejection", "invalid_audio", undefined],
+    ])(
+        "bills half the reference seconds only for %s of the upload",
+        async (_, reason, billedUsage) => {
+            // 12 seconds of 8-bit mono silence at 800 Hz.
+            const wav = new Uint8Array(44 + 12 * 800);
+            const view = new DataView(wav.buffer);
+            wav.set(new TextEncoder().encode("RIFF"), 0);
+            view.setUint32(4, 36 + 12 * 800, true);
+            wav.set(new TextEncoder().encode("WAVEfmt "), 8);
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, 800, true);
+            view.setUint32(28, 800, true);
+            view.setUint16(32, 1, true);
+            view.setUint16(34, 8, true);
+            wav.set(new TextEncoder().encode("data"), 36);
+            view.setUint32(40, 12 * 800, true);
+            const fetchMock = vi
+                .spyOn(globalThis, "fetch")
+                .mockResolvedValue(
+                    Response.json(
+                        { detail: { status: "bad_request", data: { reason } } },
+                        { status: 400 },
+                    ),
+                );
+
+            const error = await generateMusic({
+                modelName: "elevenlabs/music-v2",
+                prompt: "warm indie disco",
+                referenceAudio: new File([wav], "reference.wav", {
+                    type: "audio/wav",
+                }),
+                apiKey: "test-eleven-key",
+                log,
+            }).catch((caught: unknown) => caught);
+
+            expect(error).toMatchObject({ status: 400 });
+            expect((error as { billedUsage?: unknown }).billedUsage).toEqual(
+                billedUsage,
+            );
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        },
+    );
+
     it("bills nothing when a compose request without a reference fails", async () => {
         vi.spyOn(globalThis, "fetch").mockResolvedValue(
             Response.json({ detail: "bad plan" }, { status: 422 }),

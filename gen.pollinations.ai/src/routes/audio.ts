@@ -67,6 +67,7 @@ import {
 import { generateLyria35 } from "../audio/lyria.ts";
 import { transcribeMai } from "../audio/mai-transcription.ts";
 import { generateSoniloSfx, SONILO_MODEL } from "../audio/sonilo.ts";
+import { audioSeconds } from "../audio/stem-separation.ts";
 import { toSimplified } from "../audio/zh-simplified.ts";
 import {
     type FallbackCandidate,
@@ -1752,7 +1753,25 @@ async function uploadMusicReference(opts: {
         headers: { "xi-api-key": opts.apiKey },
         body: formData,
     });
-    const response = await ensureUpstreamOk(rawResponse, uploadUrl);
+    // ElevenLabs keeps half the upload price when it rejects the reference as
+    // copyrighted. That error reports no duration, so bill half the decoded
+    // reference seconds.
+    let rejectedSeconds: number | undefined;
+    if (
+        !rawResponse.ok &&
+        /copyright/i.test(await rawResponse.clone().text())
+    ) {
+        rejectedSeconds = await audioSeconds(
+            new Uint8Array(await opts.file.arrayBuffer()),
+        ).catch(() => undefined);
+    }
+    const response = await ensureUpstreamOk(
+        rawResponse,
+        uploadUrl,
+        rejectedSeconds === undefined
+            ? undefined
+            : createAudioSecondsUsage(rejectedSeconds / 2),
+    );
     return (await response.json()) as {
         song_id?: string;
         composition_plan?: { chunks?: { duration_ms?: unknown }[] };
